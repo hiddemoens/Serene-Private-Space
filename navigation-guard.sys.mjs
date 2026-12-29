@@ -1,6 +1,33 @@
+import { isSereneSpaceId } from "./compatibility.sys.mjs";
 import { isPending } from "./session.sys.mjs";
 
 const windows = new WeakMap();
+const { gZenSpaceRoutingManager: routing } = ChromeUtils.importESModule(
+  "resource:///modules/zen/spacerouting/ZenSpaceRoutingManager.sys.mjs"
+);
+
+export function isPrivateRoute(uri) {
+  return typeof uri === "string" && /^https?:\/\//i.test(uri) &&
+    isSereneSpaceId(routing.routeUri(uri, { fromExternal: false }));
+}
+
+export async function openPrivateRoute(window, uri) {
+  if (!window) return;
+  for (let attempt = 0; attempt < 120 && !window.closed; attempt++) {
+    const state = windows.get(window);
+    if (state) {
+      try {
+        await state.openRoute(uri);
+      } catch {
+        blockNavigation(window);
+      }
+      return;
+    }
+    if (window.sereneSpaceUnavailable) break;
+    await new Promise(resolve => window.setTimeout(resolve, 100));
+  }
+  blockNavigation(window);
+}
 
 export function blockNavigation(window) {
   if (!window?.gNotificationBox || window.gNotificationBox.getNotificationWithValue("serene-isolation")) return;
@@ -11,8 +38,8 @@ export function blockNavigation(window) {
   }).catch(console.error);
 }
 
-export function protectWindow(window, spaceId, getSessionId) {
-  windows.set(window, { spaceId, getSessionId });
+export function protectWindow(window, spaceId, getSessionId, openRoute) {
+  windows.set(window, { spaceId, getSessionId, openRoute });
 }
 
 export function releaseWindow(window) {
@@ -36,6 +63,16 @@ Services.obs.addObserver(subject => {
     tab?.getAttribute("zen-workspace-id") === state.spaceId ||
     (window.gZenWorkspaces.activeWorkspace === state.spaceId && element === window.gBrowser.selectedBrowser)
   );
+
+  if (!isPending(targetId) && isPrivateRoute(channel.URI.spec)) {
+    channel.cancel(Cr.NS_ERROR_ABORT);
+    // Reopen only GET navigations. Discard referrers and never replay a form.
+    Services.tm.dispatchToMainThread(() => {
+      if (channel.requestMethod === "GET") openPrivateRoute(window, channel.URI.spec);
+      else blockNavigation(window);
+    });
+    return;
+  }
 
   const wrongOwner = isPending(targetId) && targetId !== state?.getSessionId();
   if (wrongOwner || (isPending(sourceId) && targetId !== sourceId) ||

@@ -29,7 +29,7 @@
     [spaces, "propagateWorkspaces"], [spaces, "moveTabsToWorkspace"],
     [spaces, "_shouldShowTab"], [spaces, "shouldBlockTabSelection"],
     [browser, "addTab"], [browser, "adoptTab"], [browser, "replaceTabWithWindow"],
-    [window.gZenGlanceManager, "openGlance"], [window.gZenTabRenamer, "start"],
+    [window.gZenThemePicker, "openThemePicker"], [window.gZenGlanceManager, "openGlance"], [window.gZenTabRenamer, "start"],
     [window.gZenFolders, "createFolder"], [window.gZenFolders, "changeFolderToSpace"],
     [browser, "addTabGroup"], [browser, "removeTabGroup"],
     ...["openURI", "createContentWindow", "openURIInFrame", "createContentWindowInFrame"]
@@ -37,6 +37,7 @@
   ];
 
   async function unavailable() {
+    window.sereneSpaceUnavailable = true;
     // Hide an older installed instance immediately, including while its
     // normal removal is still updating the switcher.
     if (existing) {
@@ -121,6 +122,27 @@
     serene.containerTabId || serene.locked;
   restoreIdentity(serene);
   if (needsRepair) spaces.saveWorkspace(serene);
+
+  const libraryCard = `.zen-library-space[data-uuid="${CSS.escape(serene.uuid)}"]`;
+  const libraryStyle = document.createElementNS("http://www.w3.org/1999/xhtml", "style");
+  const displayOnly = libraryCard + " :is(.zen-library-space-icon, .zen-library-space-name)";
+  libraryStyle.textContent =
+    libraryCard + ' :is([data-l10n-id="library-spaces-theme-button"],' +
+    ' [data-l10n-id="library-spaces-move-button"]) { display: none !important; } ' +
+    displayOnly + ':disabled { opacity: 1; pointer-events: none; } ' +
+    libraryCard + ' .zen-library-space-footer { justify-content: flex-end !important; }';
+  document.documentElement.append(libraryStyle);
+  function disableLibraryEditors() {
+    for (const button of document.querySelectorAll(displayOnly)) button.disabled = true;
+  }
+  const libraryObserver = new MutationObserver(disableLibraryEditors);
+  libraryObserver.observe(document.documentElement, { subtree: true, childList: true });
+  disableLibraryEditors();
+  restore.push(() => {
+    libraryObserver.disconnect();
+    libraryStyle.remove();
+    for (const button of document.querySelectorAll(displayOnly)) button.disabled = false;
+  });
 
   let menuTargetsPrivate = false;
   const menu = document.getElementById("zenWorkspaceMoreActions");
@@ -242,13 +264,38 @@
   let currentId = null;
   const isActive = () => spaces.activeWorkspace === serene.uuid;
   const notifyBlocked = () => guard.blockNavigation(window);
-  guard.protectWindow(window, serene.uuid, () => currentId);
+  const themePicker = window.gZenThemePicker;
+  const openThemePicker = themePicker.openThemePicker;
+  replace(themePicker, "openThemePicker", function (...args) {
+    if (!isActive()) return openThemePicker.apply(this, args);
+  });
+  const regularDestination = () => spaces.getWorkspaces().find(space => !isSereneSpace(space));
+  guard.protectWindow(window, serene.uuid, () => currentId, async uri => {
+    const target = spaces.getWorkspaceFromId(serene.uuid);
+    if (!target) throw new Error("Private Space is unavailable");
+    if (!isActive()) await spaces.changeWorkspace(target);
+    if (!isActive()) throw new Error("Private Space could not be selected");
+    const tab = browser.addTrustedTab(uri, { skipRoute: true, zenWorkspaceId: serene.uuid });
+    if (!tab || !sessions.isPending(tabContainerId(tab))) {
+      throw new Error("Private Space container was not established");
+    }
+    browser.selectedTab = tab;
+  });
 
   const addTab = browser.addTab;
   replace(browser, "addTab", function (uri, options = {}) {
     const openerId = options.openWindowInfo?.originAttributes.userContextId ??
       options.openerBrowser?.browsingContext?.originAttributes.userContextId ??
       options.triggeringPrincipal?.originAttributes.userContextId;
+    if (!options.skipRoute && !options._forZenEmptyTab && guard.isPrivateRoute(uri)) {
+      guard.openPrivateRoute(window, uri);
+      return null;
+    }
+    if (options.fromExternal && isActive()) {
+      const fallback = regularDestination();
+      if (!fallback) return null;
+      options = { ...options, zenWorkspaceId: fallback.uuid };
+    }
     const destination = options.zenWorkspaceId ?? spaces.activeWorkspace;
     if (sessions.isPending(openerId) && (!isActive() || openerId !== currentId)) {
       notifyBlocked();
@@ -367,6 +414,11 @@
            where === Ci.nsIBrowserDOMWindow.OPEN_DEFAULTWINDOW)) {
         notifyBlocked();
         return null;
+      }
+      if (isActive() && (flags & Ci.nsIBrowserDOMWindow.OPEN_EXTERNAL) &&
+          (where === Ci.nsIBrowserDOMWindow.OPEN_CURRENTWINDOW ||
+           where === Ci.nsIBrowserDOMWindow.OPEN_DEFAULTWINDOW)) {
+        where = Ci.nsIBrowserDOMWindow.OPEN_NEWTAB;
       }
       return original.call(this, uri, opener, where, flags, ...args);
     });

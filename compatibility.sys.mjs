@@ -21,5 +21,7 @@ export function findSereneSpaces(spaces) {
   ];
 }
 
-export const isSereneSpace = space => ownedIds().includes(space.uuid) ||
+export const isSereneSpaceId = id => ownedIds().includes(id);
+
+export const isSereneSpace = space => isSereneSpaceId(space.uuid) ||
   hasOriginalIdentity(space);

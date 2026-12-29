@@ -12,6 +12,10 @@ Serene adds a desktop-only Private Space to the far right of Zen’s Space switc
 
 This release supports Zen Beta 1.28b with Sine 2.3.4.1c. It checks the browser version and required internal hooks before enabling Private Space. New Zen versions need separate testing.
 
+## Route a site to Private Space
+
+In Zen’s **Space Routing** settings, add a matching rule and choose **Private Space** as the destination. Matching web links open in the receiving window’s temporary container. If the mod cannot start that session, it blocks the navigation and shows a warning. Form submissions are not replayed across containers.
+
 ## Privacy behavior
 
 The mod disables global history for its temporary tabs and excludes Private Space from Zen Spaces Sync, Firefox Open Tabs Sync, and local window mirroring. Temporary site data can be written to disk while browsing. The mod clears it when you leave or close the window. After a force-quit, a cleanup list lets the mod remove leftover data on the next launch with the mod enabled.
