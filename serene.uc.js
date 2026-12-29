@@ -19,17 +19,17 @@
   }
   if (!previous || !spaces.activeWorkspaceElement || !spaces.workspaceEnabled) return;
   const browser = window.gBrowser;
-  const { supportedBuild, supportedVersion, mask, isSereneSpace } = ChromeUtils.importESModule(
+  const { supportedBuild, supportedVersion, mask, isSereneSpace, findSereneSpaces } = ChromeUtils.importESModule(
     "chrome://sine/content/serene-preview/compatibility.sys.mjs"
   );
-  const existing = spaces.getWorkspaces().find(isSereneSpace);
+  const [existing, ...duplicates] = findSereneSpaces(spaces.getWorkspaces());
   const required = [
     [spaces, "createAndSaveWorkspace"], [spaces, "changeWorkspace"],
     [spaces, "removeWorkspace"], [spaces, "saveWorkspace"], [spaces, "reorderWorkspace"],
     [spaces, "propagateWorkspaces"], [spaces, "moveTabsToWorkspace"],
     [spaces, "_shouldShowTab"], [spaces, "shouldBlockTabSelection"],
     [browser, "addTab"], [browser, "adoptTab"], [browser, "replaceTabWithWindow"],
-    [window.gZenGlanceManager, "openGlance"],
+    [window.gZenGlanceManager, "openGlance"], [window.gZenTabRenamer, "start"],
     [window.gZenFolders, "createFolder"], [window.gZenFolders, "changeFolderToSpace"],
     [browser, "addTabGroup"], [browser, "removeTabGroup"],
     ...["openURI", "createContentWindow", "openURIInFrame", "createContentWindowInFrame"]
@@ -81,15 +81,113 @@
   }
 
   const serene = existing ?? await spaces.createAndSaveWorkspace("Private Space", mask);
-  if (existing?.name === "Serene Demo") {
-    existing.name = "Private Space";
-    await spaces.saveWorkspace(existing);
-  }
   if (!serene || !previous) return;
   sync.rememberLocalSpace(serene.uuid);
 
+  // Older versions rediscovered the Space by its editable icon. Remove
+  // empty duplicates while preserving anything that now contains user data.
+  for (const duplicate of duplicates) {
+    const hasContent = Array.from(Services.wm.getEnumerator("navigator:browser")).some(candidate => {
+      const manager = candidate.gZenWorkspaces;
+      return manager?.allStoredTabs?.some(tab =>
+        tab.getAttribute("zen-workspace-id") === duplicate.uuid && !tab.hasAttribute("zen-empty-tab")
+      ) || manager?.allTabGroups?.some(group =>
+        group.getAttribute("zen-workspace-id") === duplicate.uuid
+      );
+    });
+    if (hasContent || !spaces.getWorkspaceFromId(duplicate.uuid)) continue;
+    if (spaces.activeWorkspace === duplicate.uuid) await spaces.changeWorkspace(serene);
+    await spaces.removeWorkspace(duplicate.uuid);
+  }
+
+  const theme = structuredClone(serene.theme);
+  const protectedSpaces = new WeakSet();
+  function restoreIdentity(space) {
+    if (!protectedSpaces.has(space)) {
+      for (const [property, value] of Object.entries({ name: "Private Space", icon: mask })) {
+        Object.defineProperty(space, property, {
+          configurable: true, enumerable: true,
+          get: () => value,
+          set: () => {},
+        });
+      }
+      protectedSpaces.add(space);
+    }
+    space.theme = structuredClone(theme);
+    space.containerTabId = 0;
+    delete space.locked;
+  }
+  const needsRepair = serene.name !== "Private Space" || serene.icon !== mask ||
+    serene.containerTabId || serene.locked;
+  restoreIdentity(serene);
+  if (needsRepair) spaces.saveWorkspace(serene);
+
+  let menuTargetsPrivate = false;
+  const menu = document.getElementById("zenWorkspaceMoreActions");
+  const controls = [
+    "context_zenEditWorkspace", "context_zenEditWorkspaceIcon", "context_zenChangeWorkspaceTheme",
+    "context_zenWorkspacesOpenInContainerTab", "context_zenSpaceLock",
+    "context_zenShareWorkspace", "context_zenDeleteWorkspace",
+  ];
+  const hiddenStates = new Map();
+  function restoreMenu() {
+    for (const [item, hidden] of hiddenStates) item.hidden = hidden;
+    hiddenStates.clear();
+    menu?.removeAttribute("serene-managed");
+  }
+
+  function updateManagedMenu(event) {
+    if (event.target !== menu) return;
+    const target = menu.triggerNode || menu.anchorNode || event.explicitOriginalTarget;
+    const anchor = target?.closest?.("[zen-workspace-id]");
+    menuTargetsPrivate = (anchor?.getAttribute("zen-workspace-id") ?? spaces.activeWorkspace) === serene.uuid;
+    if (!menuTargetsPrivate) return;
+    menu.setAttribute("serene-managed", "true");
+    for (const id of controls) {
+      const item = document.getElementById(id);
+      if (!item) continue;
+      hiddenStates.set(item, item.hidden);
+      item.hidden = true;
+    }
+  }
+
+  function onMenuHidden(event) {
+    if (event.target === menu) restoreMenu();
+  }
+  menu?.addEventListener("popupshowing", updateManagedMenu);
+  menu?.addEventListener("popuphidden", onMenuHidden);
+  restore.push(() => {
+    restoreMenu();
+    menu?.removeEventListener("popupshowing", updateManagedMenu);
+    menu?.removeEventListener("popuphidden", onMenuHidden);
+  });
+
+  const renamer = window.gZenTabRenamer;
+  const startRename = renamer.start;
+  replace(renamer, "start", function (event, ...args) {
+    const indicator = event?.target?.closest(".zen-current-workspace-indicator-name");
+    if (indicator?.closest("[zen-workspace-id]")?.getAttribute("zen-workspace-id") === serene.uuid) {
+      return;
+    }
+    return startRename.call(this, event, ...args);
+  });
+
+  const changeWorkspaceIcon = spaces.changeWorkspaceIcon;
+  replace(spaces, "changeWorkspaceIcon", function (...args) {
+    const editingPrivate = menu?.state === "open" || menu?.state === "showing"
+      ? menuTargetsPrivate : this.activeWorkspace === serene.uuid;
+    if (!editingPrivate) return changeWorkspaceIcon.apply(this, args);
+  });
+
+  const removeWorkspace = spaces.removeWorkspace;
+  replace(spaces, "removeWorkspace", function (id) {
+    if (id === serene.uuid) return Promise.resolve();
+    return removeWorkspace.call(this, id);
+  });
+
   const saveWorkspace = spaces.saveWorkspace;
   replace(spaces, "saveWorkspace", function (space, position = {}) {
+    if (space.uuid === serene.uuid) restoreIdentity(space);
     if (space.uuid !== serene.uuid && !this.getWorkspaceFromId(space.uuid)) {
       const order = this.getWorkspaces();
       const last = order.at(-1);
@@ -118,8 +216,11 @@
   const propagateWorkspaces = spaces.propagateWorkspaces;
   replace(spaces, "propagateWorkspaces", function (order) {
     const index = order.findIndex(space => space.uuid === serene.uuid);
-    if (index >= 0 && index < order.length - 1) {
-      order = [...order.slice(0, index), ...order.slice(index + 1), order[index]];
+    if (index >= 0) {
+      restoreIdentity(order[index]);
+      if (index < order.length - 1) {
+        order = [...order.slice(0, index), ...order.slice(index + 1), order[index]];
+      }
     }
     return propagateWorkspaces.call(this, order);
   });
@@ -311,10 +412,10 @@
 
   const changeWorkspace = spaces.changeWorkspace;
   replace(spaces, "changeWorkspace", async function (...args) {
-    const wasPrivate = this.activeWorkspace === serene.uuid;
-    const tabs = wasPrivate ? Array.from(this.allStoredTabs) : [];
+    const shouldClean = currentId !== null || this.activeWorkspace === serene.uuid;
+    const tabs = shouldClean ? Array.from(this.allStoredTabs) : [];
     const result = await changeWorkspace.apply(this, args);
-    if (wasPrivate && this.activeWorkspace !== serene.uuid) await endSession(tabs);
+    if (shouldClean && this.activeWorkspace !== serene.uuid) await endSession(tabs);
     return result;
   });
 
