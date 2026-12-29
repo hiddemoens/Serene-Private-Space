@@ -1,0 +1,21 @@
+{
+  "id": "serene-preview",
+  "name": "Serene Private Space",
+  "description": "A desktop-only Zen Space that clears its temporary browsing session when you leave.",
+  "version": "0.1.0",
+  "author": "Hidde Moens",
+  "fork": [
+    "zen"
+  ],
+  "supportsUnload": true,
+  "scripts": {
+    "startup.sys.mjs": {},
+    "serene.uc.js": {
+      "include": [
+        "chrome://browser/content/browser.xhtml"
+      ]
+    }
+  },
+  "image": "https://raw.githubusercontent.com/hiddemoens/Serene-Browser/main/docs/serene-logo.webp",
+  "homepage": "https://github.com/hiddemoens/Serene-Private-Space"
+}
